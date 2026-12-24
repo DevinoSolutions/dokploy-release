@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -201,6 +202,47 @@ test("delivery push: a probe timeout is a warning and the manifest is still writ
 		});
 		assert.equal(result.status, 1);
 	});
+});
+
+// A local registry that names a token endpoint on another site: the probe must not call it and the release must go on.
+const runWithForeignRealm = async (delivery) => {
+	const seen = [];
+	const server = createServer((request, response) => {
+		seen.push(request.url);
+		response.writeHead(401, { "www-authenticate": 'Bearer realm="https://auth.other-site.invalid/token",service="registry"' });
+		response.end();
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const dir = mkdtempSync(join(tmpdir(), "dokploy-release-"));
+	try {
+		writeFileSync(join(dir, "out.txt"), "");
+		const env = baseEnv(dir, {
+			INPUT_REGISTRY_READY: "true",
+			INPUT_REGISTRY_READY_TIMEOUT: "0",
+			INPUT_DELIVERY: delivery,
+			INPUT_EXISTING_IMAGE: `127.0.0.1:${server.address().port}/acme/web@${D("e")}`,
+		});
+		const child = spawn("node", [cli, "manifest"], { env });
+		let stdout = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		const status = await new Promise((resolve) => child.on("close", resolve));
+		return { status, stdout, seen, out: readFileSync(join(dir, "out.txt"), "utf8") };
+	} finally {
+		server.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+};
+
+test("a registry whose token endpoint is on another site: the probe is skipped with a warning and the release is published, in both delivery modes", async () => {
+	for (const delivery of ["pull", "push"]) {
+		const result = await runWithForeignRealm(delivery);
+		assert.equal(result.status, 0, `${delivery}: ${result.stdout}`);
+		assert.match(result.stdout, /::warning title=dokploy-release::.*auth\.other-site\.invalid.*not called/, delivery);
+		assert.match(result.out, /^published=true$/m, delivery);
+		assert.deepEqual(result.seen, ["/v2/"], `${delivery}: the registry saw only the ping`);
+	}
 });
 
 test("delivery push still fails on an ambiguous registry-ready-token (several registries, none named)", () =>

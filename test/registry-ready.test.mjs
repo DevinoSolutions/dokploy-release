@@ -61,11 +61,19 @@ const ghcrHandler = (manifestStatuses) => {
 
 const run = (extra) => {
 	const logs = [];
+	const warnings = [];
 	const clock = makeClock();
 	return {
 		logs,
+		warnings,
 		clock,
-		promise: waitForRegistryReady({ now: clock.now, sleep: clock.sleep, log: (line) => logs.push(line), ...extra }),
+		promise: waitForRegistryReady({
+			now: clock.now,
+			sleep: clock.sleep,
+			log: (line) => logs.push(line),
+			warn: (line) => warnings.push(line),
+			...extra,
+		}),
 	};
 };
 
@@ -387,4 +395,178 @@ test("slow requests: every request gets an abort signal and no attempt starts pa
 	);
 	assert.ok(signals >= 2);
 	assert.ok(time < 40_000 + 30_000, `ran until ${time} ms`);
+});
+
+// Plain http is for the local machine only: the host is parsed and compared exactly, never by prefix.
+test("only localhost, 127.0.0.1 and [::1] are probed over http; look-alike hosts get https", async () => {
+	for (const [host, scheme] of [
+		["localhost", "http"],
+		["localhost:5000", "http"],
+		["127.0.0.1", "http"],
+		["127.0.0.1:5000", "http"],
+		["127.0.0.1.attacker.example", "https"],
+		["127.0.0.1.attacker.example:5000", "https"],
+		["127.0.0.10", "https"],
+		["localhost.attacker.example", "https"],
+		["x.localhost", "https"],
+		["registry.example.com", "https"],
+	]) {
+		const { fetchImpl, calls } = makeFetch(() => ({ status: 200 }));
+		const { promise } = run({ refs: [`${host}/acme/web@${DIGEST}`], fetchImpl, token: SECRET });
+		await promise;
+		assert.equal(calls.length, 1, host);
+		assert.equal(calls[0].url, `${scheme}://${host}/v2/acme/web/manifests/${DIGEST}`, host);
+		assert.equal(calls[0].headers.Authorization, `Bearer ${SECRET}`, host);
+	}
+});
+
+test("the registry token is never sent in clear text to a look-alike of a local host", async () => {
+	const { fetchImpl, calls } = makeFetch(() => ({ status: 200 }));
+	const { promise } = run({ refs: [`127.0.0.1.attacker.example/acme/web@${DIGEST}`], fetchImpl, token: SECRET });
+	await promise;
+	for (const call of calls) assert.ok(call.url.startsWith("https://"), call.url);
+});
+
+// A registry names its token endpoint (realm) itself, so the realm is only called when it is https (http only
+// between two local hosts), has no credentials and is on the registry's own site. A realm that fails these
+// rules is never called: the readiness probe is skipped for that image with a warning, the release goes on.
+const challenged = (realm) =>
+	makeFetch((url) => {
+		if (url.endsWith("/v2/")) {
+			return { status: 401, headers: { "www-authenticate": `Bearer realm="${realm}",service="s"` } };
+		}
+		if (url.startsWith(realm)) return { status: 200, json: { token: SECRET } };
+		return { status: 200 };
+	});
+
+test("a token realm that is not https, has credentials or is on another site is not called: the probe is skipped with a warning", async () => {
+	for (const [registry, realm] of [
+		["registry.example.com", "http://auth.example.com/token"],
+		["registry.example.com", "https://evil.example.net/token"],
+		["registry.example.com", "https://auth.example.com.evil.net/token"],
+		["registry.example.com", "https://169.254.169.254/latest/meta-data"],
+		["registry.example.com", "https://127.0.0.1/token"],
+		["registry.example.com", "https://user:pass@auth.example.com/token"],
+		["registry.example.com", "file:///etc/passwd"],
+		["registry.example.com", "ftp://auth.example.com/token"],
+		["registry.example.com", "not a url"],
+		["registry.example.co.uk", "https://other.co.uk/token"],
+		["localhost:5000", "http://169.254.169.254/token"],
+		["10.0.0.5:5000", "https://10.0.0.6/token"],
+	]) {
+		const { fetchImpl, calls } = challenged(realm);
+		const { promise, clock, warnings } = run({ refs: [`${registry}/team/app@${DIGEST}`], fetchImpl });
+		await promise;
+		assert.equal(calls.length, 1, `${registry} ${realm}: only the /v2/ ping may be sent`);
+		assert.ok(calls[0].url.endsWith("/v2/"), `${registry} ${realm}`);
+		assert.equal(warnings.length, 1, `${registry} ${realm}: one warning`);
+		assert.match(warnings[0], /token endpoint .* so it is not called/, realm);
+		assert.match(warnings[0], /readiness probe is skipped/, realm);
+		assert.deepEqual(clock.sleeps, [], `${registry} ${realm}: a skipped probe is not retried`);
+	}
+});
+
+test("a skipped image does not hide a failure of another image in the same probe", async () => {
+	const other = `ghcr.io/acme/other@${DIGEST}`;
+	const { fetchImpl, calls } = makeFetch((url) => {
+		if (url.endsWith("/v2/")) {
+			return { status: 401, headers: { "www-authenticate": 'Bearer realm="https://evil.example.net/token",service="s"' } };
+		}
+		if (url.startsWith("https://ghcr.io/token")) return { status: 200, json: { token: SECRET } };
+		return { status: 404 };
+	});
+	const { promise, warnings } = run({ refs: [`registry.example.com/team/app@${DIGEST}`, other], timeoutSeconds: 0, fetchImpl });
+	await assert.rejects(promise, RegistryNotReadyError);
+	assert.equal(warnings.length, 1);
+	assert.ok(!calls.some((call) => call.url.includes("evil.example.net")));
+});
+
+test("a skipped probe names the realm host only, never its path or query", async () => {
+	const { fetchImpl, calls } = challenged("https://evil.example.net/private/path?token=abc");
+	const { promise, warnings, logs } = run({ refs: [`registry.example.com/team/app@${DIGEST}`], fetchImpl });
+	await promise;
+	assert.equal(warnings.length, 1);
+	assert.match(warnings[0], /evil\.example\.net/);
+	for (const line of [...warnings, ...logs]) {
+		assert.ok(!line.includes("private/path") && !line.includes("token=abc"), line);
+	}
+	assert.ok(!calls.some((call) => call.url.includes("evil.example.net")), "no request reaches the refused host");
+});
+
+test("the default warning is a single-line workflow command", async () => {
+	const { fetchImpl } = challenged("https://evil.example.net/token");
+	const lines = [];
+	const original = console.log;
+	console.log = (line) => lines.push(String(line));
+	try {
+		const clock = makeClock();
+		await waitForRegistryReady({
+			refs: [`registry.example.com/team/app@${DIGEST}`],
+			fetchImpl,
+			now: clock.now,
+			sleep: clock.sleep,
+			log: () => {},
+		});
+	} finally {
+		console.log = original;
+	}
+	assert.equal(lines.length, 1);
+	assert.match(lines[0], /^::warning title=dokploy-release::registry\.example\.com\/team\/app@sha256:/);
+	assert.ok(!/[\r\n]/.test(lines[0]));
+});
+
+test("realm pairs of real registries: same-site and related-site names are called, a separate SSO domain is skipped", async () => {
+	for (const [registry, realm, called] of [
+		["ghcr.io", "https://ghcr.io/token", true],
+		["docker.elastic.co", "https://docker-auth.elastic.co/token", true],
+		["registry.gitlab.com", "https://gitlab.com/jwt/auth", true],
+		["nvcr.io", "https://authn.nvidia.com/token", false],
+		["registry.redhat.io", "https://sso.redhat.com/auth/realms/rhcc/protocol/redhat-docker-v2/auth", false],
+	]) {
+		const { fetchImpl, calls } = challenged(realm);
+		const { promise, warnings } = run({ refs: [`${registry}/team/app@${DIGEST}`], fetchImpl });
+		await promise;
+		if (called) {
+			assert.equal(warnings.length, 0, `${registry}: no warning`);
+			assert.ok(calls.some((call) => call.url.startsWith(realm)), `${registry}: the realm is called`);
+		} else {
+			assert.equal(warnings.length, 1, `${registry}: warning`);
+			assert.ok(!calls.some((call) => call.url.startsWith(realm)), `${registry}: the foreign realm is not called`);
+		}
+	}
+});
+
+test("ghcr.io: the fixed token endpoint is used whatever the registry says, and the probe runs normally", async () => {
+	const { fetchImpl, calls } = makeFetch((url) => {
+		if (url.startsWith("https://ghcr.io/token")) return { status: 200, json: { token: SECRET } };
+		return { status: 200 };
+	});
+	const { promise, warnings } = run({ refs: [GHCR], fetchImpl });
+	await promise;
+	assert.deepEqual(warnings, []);
+	assert.equal(calls.length, 2, "one token request, one HEAD, no /v2/ ping");
+	assert.ok(calls[0].url.startsWith("https://ghcr.io/token?"), calls[0].url);
+	assert.ok(calls[0].url.includes("scope=repository%3Aacme%2Fshop%3Apull"), calls[0].url);
+	assert.equal(calls[1].headers.Authorization, `Bearer ${SECRET}`);
+});
+
+test("token realms on the registry's own site are still called", async () => {
+	for (const [registry, realm] of [
+		["registry.example.com", "https://auth.example.com/token"],
+		["registry.example.com", "https://registry.example.com/token"],
+		["registry.example.com", "https://registry.example.com:8443/token"],
+		["registry.example.com", "https://example.com/token"],
+		["registry-1.docker.io", "https://auth.docker.io/token"],
+		["registry.gitlab.com", "https://gitlab.com/jwt/auth"],
+		["registry.example.co.uk", "https://auth.example.co.uk/token"],
+		["localhost:5000", "http://localhost:5000/token"],
+		["127.0.0.1:5000", "http://127.0.0.1:5000/token"],
+	]) {
+		const { fetchImpl, calls } = challenged(realm);
+		const { promise } = run({ refs: [`${registry}/team/app@${DIGEST}`], fetchImpl });
+		await promise;
+		assert.equal(calls.length, 3, `${registry} ${realm}`);
+		assert.ok(calls[1].url.startsWith(realm), `${registry} ${realm}: ${calls[1].url}`);
+		assert.equal(calls[2].headers.Authorization, `Bearer ${SECRET}`);
+	}
 });
