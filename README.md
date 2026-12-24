@@ -71,8 +71,8 @@ The anonymous pull token comes from `https://ghcr.io/token` for ghcr.io and from
 a registry that does not challenge is probed without authorization. A token endpoint that answers 200 without a token counts as a failed attempt. Tokens are never printed.
 Plain `http` is used only for a registry on this machine (`localhost`, `127.0.0.1` or `[::1]`, compared exactly, with an optional port); every other host is probed over `https`.
 The token endpoint a registry names (`realm`) is called only when it is `https` (`http` only for a local registry whose endpoint is local too), carries no credentials, and is on the registry's own site
-(for example `auth.docker.io` for `registry-1.docker.io`, or `gitlab.com` for `registry.gitlab.com`). Otherwise the probe stops at once, without a retry, and names the endpoint's host;
-set `registry-ready: 'false'` for a registry whose token endpoint lives on another site.
+(for example `auth.docker.io` for `registry-1.docker.io`, or `gitlab.com` for `registry.gitlab.com`). Otherwise that endpoint is not called: the probe is skipped for that image, a `::warning::` names the endpoint's host,
+and the release continues (in both delivery modes) without the readiness guarantee for that image. This applies, for example, to a registry whose sign-in service lives on another domain.
 
 **Why the probe exists.** Dokploy polls GitHub Deployments and pulls the digest anonymously about 20 s after the release is published. GHCR can lag
 before a freshly pushed manifest is anonymously readable: a public package's new digest answered `denied: denied` 28 s after the push and was readable 11 minutes later.

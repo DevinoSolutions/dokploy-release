@@ -10,8 +10,8 @@
 
 export class ReadyOptionError extends Error {}
 export class RegistryNotReadyError extends Error {}
-// A registry answer that no wait can fix (a token endpoint this action refuses to call): not retried.
-class RefusedError extends RegistryNotReadyError {}
+// A token endpoint this action refuses to call: the image is not probed (a warning), the release is not failed.
+class RefusedError extends Error {}
 
 export const DEFAULT_TIMEOUT_SECONDS = 300;
 export const MAX_TIMEOUT_SECONDS = 3600;
@@ -188,7 +188,7 @@ const anonymousToken = async (fetchImpl, budget, host, repo) => {
 		return {
 			refused:
 				`the token endpoint ${shownHost(realm)} that ${host} names ${problem}, so it is not called. ` +
-				"Set registry-ready: 'false' to skip the readiness probe for this registry.",
+				"The readiness probe is skipped for this image.",
 		};
 	}
 	const url = new URL(realm);
@@ -243,7 +243,7 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Waits for one ref. now() and sleep() are injectable so tests run without waiting.
 // No attempt starts at or after the deadline, and every request is bounded by the time that is left.
-const waitForRef = async ({ fetchImpl, ref, token, timeoutSeconds, now, sleep, log }) => {
+const waitForRef = async ({ fetchImpl, ref, token, timeoutSeconds, now, sleep, log, warn }) => {
 	const deadline = now() + timeoutSeconds * 1000;
 	let attempt = 0;
 	let last = "no answer";
@@ -259,7 +259,10 @@ const waitForRef = async ({ fetchImpl, ref, token, timeoutSeconds, now, sleep, l
 			}
 			last = result.detail;
 		} catch (error) {
-			if (error instanceof RefusedError) throw new RegistryNotReadyError(`${ref}: ${error.message}`);
+			if (error instanceof RefusedError) {
+				warn(`${ref}: ${error.message}`);
+				return;
+			}
 			last = `network error (${error?.name ?? "Error"})`;
 		}
 		const remaining = deadline - now();
@@ -285,6 +288,7 @@ export const waitForRegistryReady = async ({
 	now = Date.now,
 	sleep = realSleep,
 	log = console.log,
+	warn = (message) => console.log(`::warning title=dokploy-release::${String(message).replace(/[\r\n]+/g, " ")}`),
 }) => {
 	const unique = [...new Set(refs)];
 	const tokenHost = resolveTokenHost({ refs: unique, token, tokenRegistry });
@@ -298,6 +302,7 @@ export const waitForRegistryReady = async ({
 				now,
 				sleep,
 				log,
+				warn,
 			}),
 		),
 	);
