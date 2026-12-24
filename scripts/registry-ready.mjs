@@ -10,6 +10,8 @@
 
 export class ReadyOptionError extends Error {}
 export class RegistryNotReadyError extends Error {}
+// A registry answer that no wait can fix (a token endpoint this action refuses to call): not retried.
+class RefusedError extends RegistryNotReadyError {}
 
 export const DEFAULT_TIMEOUT_SECONDS = 300;
 export const MAX_TIMEOUT_SECONDS = 3600;
@@ -88,9 +90,65 @@ export const resolveTokenHost = ({ refs, token, tokenRegistry }) => {
 	);
 };
 
-const baseUrl = (host) => {
-	const local = host === "localhost" || host.startsWith("localhost:") || host.startsWith("127.0.0.1");
-	return `${local ? "http" : "https"}://${host}`;
+// The host name of "host[:port]" as the URL parser reads it, or null when it is not a host.
+const hostnameOf = (host) => {
+	try {
+		return new URL(`http://${host}`).hostname;
+	} catch {
+		return null;
+	}
+};
+
+// Only these exact names are the local machine; a name that merely starts with one (127.0.0.1.example.net) is not.
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+export const isLoopbackHost = (host) => LOOPBACK_HOSTNAMES.has(hostnameOf(host));
+
+// Plain http is for a registry on this machine only; everything else is https, so a token never leaves in clear text.
+const baseUrl = (host) => `${isLoopbackHost(host) ? "http" : "https"}://${host}`;
+
+// The part of a host name that one organisation owns: its last two labels, or three under a second-level
+// registry such as co.uk. A small rule instead of a public-suffix list, which this action has no dependency for.
+const SECOND_LEVEL_LABELS = new Set(["ac", "co", "com", "edu", "gov", "net", "or", "org"]);
+const siteOf = (hostname) => {
+	if (/^[0-9.]+$/.test(hostname) || hostname.includes(":")) return null; // an IP address has no site
+	const labels = hostname.split(".").filter((label) => label !== "");
+	if (labels.length < 2) return null;
+	const last = labels[labels.length - 1];
+	const wide = last.length === 2 && SECOND_LEVEL_LABELS.has(labels[labels.length - 2]) && labels.length >= 3;
+	return labels.slice(wide ? -3 : -2).join(".");
+};
+
+// Why the token endpoint (the `realm` of a registry's Bearer challenge) is refused, or null when it may be called.
+// The realm is text from the registry, so it must be https (http only between two local hosts), carry no
+// credentials and sit on the registry's own site (auth.docker.io for registry-1.docker.io, gitlab.com for
+// registry.gitlab.com). Anything else would make this runner call a host the registry names.
+export const realmProblem = (registryHost, realm) => {
+	let url;
+	try {
+		url = new URL(realm);
+	} catch {
+		return "is not a URL";
+	}
+	if (url.username !== "" || url.password !== "") return "carries credentials";
+	const registryName = hostnameOf(registryHost);
+	if (url.protocol === "http:") {
+		if (!(isLoopbackHost(registryHost) && isLoopbackHost(url.host))) return "is not https";
+	} else if (url.protocol !== "https:") {
+		return "is not https";
+	}
+	if (registryName === null) return "is not on the registry's site";
+	if (url.hostname === registryName) return null;
+	const site = siteOf(registryName);
+	return site !== null && site === siteOf(url.hostname) ? null : "is not on the registry's site";
+};
+
+// The realm host for a log line: only characters a host name has, so registry text cannot shape the line.
+const shownHost = (realm) => {
+	try {
+		return new URL(realm).host.replace(/[^A-Za-z0-9.:[\]-]/g, "?").slice(0, 80);
+	} catch {
+		return "(not a URL)";
+	}
 };
 
 // Parses `Bearer realm="...",service="...",scope="..."`.
@@ -125,6 +183,14 @@ const anonymousToken = async (fetchImpl, budget, host, repo) => {
 		realm = challenge.realm;
 		service = challenge.service ?? null;
 	}
+	const problem = realmProblem(host, realm);
+	if (problem !== null) {
+		return {
+			refused:
+				`the token endpoint ${shownHost(realm)} that ${host} names ${problem}, so it is not called. ` +
+				"Set registry-ready: 'false' to skip the readiness probe for this registry.",
+		};
+	}
 	const url = new URL(realm);
 	if (service) url.searchParams.set("service", service);
 	url.searchParams.set("scope", scope);
@@ -153,6 +219,7 @@ export const probeOnce = async ({ fetchImpl, ref, token = "", budget = () => REQ
 	let bearer = token || null;
 	if (bearer === null) {
 		const result = await anonymousToken(fetchImpl, budget, host, repo);
+		if (result.refused !== undefined) throw new RefusedError(result.refused);
 		if (result.detail !== undefined) return { ready: false, detail: result.detail };
 		bearer = result.token;
 	}
@@ -192,6 +259,7 @@ const waitForRef = async ({ fetchImpl, ref, token, timeoutSeconds, now, sleep, l
 			}
 			last = result.detail;
 		} catch (error) {
+			if (error instanceof RefusedError) throw new RegistryNotReadyError(`${ref}: ${error.message}`);
 			last = `network error (${error?.name ?? "Error"})`;
 		}
 		const remaining = deadline - now();
